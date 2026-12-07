@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, FolderEntry, FolderFilter, Pane, TextCell},
+    app::{App, FolderEntry, FolderFilter, NewFolderPrompt, NewFolderTarget, Pane, TextCell},
     markdown,
 };
 
@@ -53,6 +53,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.confirm_delete {
         draw_delete_confirmation(frame, app);
+    }
+    if let Some(prompt) = &app.new_folder {
+        draw_new_folder(frame, app, prompt);
     }
 }
 
@@ -451,8 +454,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         " Ctrl-f find  F3 next  Ctrl-e external editor  Ctrl-s save  Esc close "
     } else if matches!(app.pane, Pane::Notes | Pane::Viewer) {
         " n new  d delete  / or Ctrl-f search  e edit  E external editor  j/k scroll  ? help  q quit "
+    } else if app.uses_subfolders() {
+        " N new folder  Alt-n add root  Enter filter  Left/Right tree  ? help "
     } else {
-        " Enter filter  Left/Right tree  s settings  R reload  ? help  q quit "
+        " Alt-n add root  Enter filter  ? help "
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -470,7 +475,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help(frame: &mut Frame, app: &App) {
-    let area = centered_rect(58, 36, frame.area());
+    let area = centered_rect(58, 38, frame.area());
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(
@@ -490,6 +495,8 @@ fn draw_help(frame: &mut Frame, app: &App) {
              Ctrl-f      find text in editor\n\
              F3/Shift-F3 next/previous match in the current note\n\
              n / Ctrl-n  create a timestamped note\n\
+             N           create a folder in the active note tree\n\
+             Alt-n       create or add a separate note root\n\
              d           delete the selected note\n\
              e           edit the selected note\n\
              E / Ctrl-e  open note in external editor\n\
@@ -585,6 +592,53 @@ fn draw_delete_confirmation(frame: &mut Frame, app: &App) {
                 .borders(Borders::ALL)
                 .style(base_style(app))
                 .border_style(Style::default().fg(app.theme.error.into())),
+        )
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_new_folder(frame: &mut Frame, app: &App, prompt: &NewFolderPrompt) {
+    let area = centered_rect(64, 11, frame.area());
+    frame.render_widget(Clear, area);
+    let (title, label) = match &prompt.target {
+        NewFolderTarget::Subfolder(parent) => (
+            " New folder ",
+            if parent.as_os_str().is_empty() {
+                "Folder name (in /)".into()
+            } else {
+                format!("Folder name (in {})", parent.display())
+            },
+        ),
+        NewFolderTarget::NoteRoot => (
+            " Add note root ",
+            "Absolute path (parent must exist)".into(),
+        ),
+    };
+    let message = if let Some(error) = &prompt.error {
+        Span::styled(error.as_str(), Style::default().fg(app.theme.error.into()))
+    } else {
+        Span::styled(
+            "Enter confirm  Esc cancel",
+            Style::default().fg(app.theme.muted.into()),
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(label),
+            Line::styled(
+                format!(" {}_ ", prompt.input),
+                Style::default().bg(app.theme.field_background.into()),
+            ),
+            Line::default(),
+            Line::from(message),
+        ])
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .style(base_style(app))
+                .border_style(Style::default().fg(app.theme.accent.into())),
         )
         .wrap(Wrap { trim: false }),
         area,

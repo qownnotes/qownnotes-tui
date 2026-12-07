@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Create folders and nested subfolders with `N`, or create and register a
+  separate TUI note root with `Alt-n`
+  ([#4](https://github.com/qownnotes/qownnotes-tui/issues/4)).
+
 ## [1.3.4] - 2026-11-09
 
 ### Changed

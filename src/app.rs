@@ -60,6 +60,17 @@ pub struct FolderRow {
     pub expanded: bool,
 }
 
+pub enum NewFolderTarget {
+    Subfolder(PathBuf),
+    NoteRoot,
+}
+
+pub struct NewFolderPrompt {
+    pub target: NewFolderTarget,
+    pub input: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextCell {
     pub column: u16,
@@ -141,6 +152,7 @@ pub struct App {
     pub show_help: bool,
     pub show_settings: bool,
     pub confirm_delete: bool,
+    pub new_folder: Option<NewFolderPrompt>,
     pub settings_interval: String,
     pub folder_area: Rect,
     pub notes_area: Rect,
@@ -217,6 +229,7 @@ impl App {
             show_help: false,
             show_settings: false,
             confirm_delete: false,
+            new_folder: None,
             settings_interval: config.save_interval_seconds.to_string(),
             folder_area: Rect::default(),
             notes_area: Rect::default(),
@@ -518,6 +531,10 @@ impl App {
             }
             return;
         }
+        if self.new_folder.is_some() {
+            self.handle_new_folder_key(key, scans);
+            return;
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.copy_selection();
             return;
@@ -621,6 +638,16 @@ impl App {
             }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('s') => self.show_settings = true,
+            KeyCode::Char('n') if key.modifiers == KeyModifiers::ALT => {
+                self.prompt_for_folder(NewFolderTarget::NoteRoot);
+            }
+            KeyCode::Char('N')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.prompt_for_subfolder();
+            }
             KeyCode::Char('n') => self.create_note(),
             KeyCode::Char('d') if self.current_note.is_some() => self.confirm_delete = true,
             KeyCode::Char('/') => {
@@ -1209,7 +1236,9 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) {
-        if self.editing {
+        if let Some(prompt) = &mut self.new_folder {
+            prompt.paste(text);
+        } else if self.editing {
             // Terminal paste shortcuts send text without the original key modifiers.
             self.record_edit(None, |app| app.paste_editor_link(&normalize_paste(text)));
         }
@@ -1482,7 +1511,7 @@ impl App {
     }
 
     fn handle_mouse_event(&mut self, mouse: MouseEvent, scans: &Sender<ScanResult>) {
-        if self.show_settings || self.confirm_delete {
+        if self.show_settings || self.confirm_delete || self.new_folder.is_some() {
             return;
         }
         if self.show_help {
@@ -1707,23 +1736,7 @@ impl App {
             };
             if let FolderEntry::NoteFolder(folder) = entry {
                 if folder != self.active_folder {
-                    self.active_folder = folder;
-                    self.selected_folder_row = folder;
-                    self.subfolders.clear();
-                    self.folder_filter = FolderFilter::AllNotes;
-                    self.expanded_subfolders.clear();
-                    self.expanded_subfolders.insert(PathBuf::new());
-                    self.search_query.clear();
-                    self.searching = false;
-                    self.all_notes.clear();
-                    self.notes.clear();
-                    self.content.clear();
-                    self.reset_note_state();
-                    self.current_note = None;
-                    self.viewer_scroll = 0;
-                    self.note_history.clear();
-                    self.note_history_index = None;
-                    self.start_scan(scans);
+                    self.switch_note_folder(folder, scans);
                     if let Err(error) = config::selected_note_folder(self.root()) {
                         self.status = format!("Unable to remember note folder: {error:#}");
                     }
@@ -2185,6 +2198,168 @@ impl App {
         self.loading = false;
     }
 
+    fn switch_note_folder(&mut self, folder: usize, scans: &Sender<ScanResult>) {
+        self.active_folder = folder;
+        self.selected_folder_row = folder;
+        self.subfolders.clear();
+        self.folder_filter = FolderFilter::AllNotes;
+        self.expanded_subfolders.clear();
+        self.expanded_subfolders.insert(PathBuf::new());
+        self.search_query.clear();
+        self.searching = false;
+        self.all_notes.clear();
+        self.notes.clear();
+        self.content.clear();
+        self.reset_note_state();
+        self.current_note = None;
+        self.remembered_note = None;
+        self.viewer_scroll = 0;
+        self.note_history.clear();
+        self.note_history_index = None;
+        self.start_scan(scans);
+    }
+
+    fn prompt_for_subfolder(&mut self) {
+        let parent = if self.pane == Pane::Folders {
+            match self
+                .folder_rows()
+                .get(self.selected_folder_row)
+                .map(|row| &row.entry)
+            {
+                Some(FolderEntry::Directory(path)) => path.clone(),
+                Some(FolderEntry::NoteFolder(index)) if *index != self.active_folder => {
+                    self.status = "Press Enter to activate this note root first".into();
+                    return;
+                }
+                _ => PathBuf::new(),
+            }
+        } else {
+            match &self.folder_filter {
+                FolderFilter::AllNotes => PathBuf::new(),
+                FolderFilter::Directory(path) => path.clone(),
+            }
+        };
+        if !self.uses_subfolders() {
+            self.status = "Enable “Use note subfolders” in QOwnNotes to create subfolders".into();
+            return;
+        }
+        self.prompt_for_folder(NewFolderTarget::Subfolder(parent));
+    }
+
+    fn prompt_for_folder(&mut self, target: NewFolderTarget) {
+        if self.loading {
+            self.status = "Wait for the note scan to finish before creating a folder".into();
+            return;
+        }
+        self.new_folder = Some(NewFolderPrompt {
+            target,
+            input: String::new(),
+            error: None,
+        });
+    }
+
+    fn handle_new_folder_key(&mut self, key: KeyEvent, scans: &Sender<ScanResult>) {
+        let Some(mut prompt) = self.new_folder.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                self.save_note();
+                let result = if self.dirty {
+                    Err(anyhow::anyhow!(
+                        "Save the current note before switching folders"
+                    ))
+                } else {
+                    match &prompt.target {
+                        NewFolderTarget::Subfolder(parent) => {
+                            self.create_subfolder(parent, prompt.input.trim())
+                        }
+                        NewFolderTarget::NoteRoot => {
+                            self.add_note_root(Path::new(prompt.input.trim()), scans)
+                        }
+                    }
+                };
+                match result {
+                    Ok(()) => return,
+                    Err(error) => prompt.error = Some(format!("{error:#}")),
+                }
+            }
+            KeyCode::Backspace => {
+                prompt.input.pop();
+                prompt.error = None;
+            }
+            KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                if let Some(text) = self.clipboard.text() {
+                    prompt.paste(&text);
+                }
+            }
+            KeyCode::Char(character)
+                if !character.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.push(character);
+                prompt.error = None;
+            }
+            _ => {}
+        }
+        self.new_folder = Some(prompt);
+    }
+
+    fn create_subfolder(&mut self, parent: &Path, name: &str) -> anyhow::Result<()> {
+        validate_folder_name(name)?;
+        let patterns = scan::subfolder_patterns(&self.ignored_subfolder_patterns);
+        if scan::is_ignored_subfolder(name.as_ref(), &patterns) {
+            anyhow::bail!("This folder name is reserved or ignored by the note scanner");
+        }
+        let directory = writable_note_directory(self.root(), parent)?;
+        fs::create_dir(directory.join(name)).context("Cannot create folder")?;
+
+        let relative = parent.join(name);
+        if let Err(index) = self.subfolders.binary_search(&relative) {
+            self.subfolders.insert(index, relative.clone());
+        }
+        self.select_directory(&relative);
+        self.folder_filter = FolderFilter::Directory(relative.clone());
+        self.search_query.clear();
+        self.apply_search();
+        self.pane = Pane::Folders;
+        self.status = format!("Created {}", relative.display());
+        Ok(())
+    }
+
+    fn add_note_root(&mut self, path: &Path, scans: &Sender<ScanResult>) -> anyhow::Result<()> {
+        let Some((parent, name)) = path
+            .parent()
+            .zip(path.file_name())
+            .filter(|_| path.is_absolute())
+        else {
+            anyhow::bail!("Enter an absolute path with a folder name");
+        };
+        validate_folder_name(name.to_str().context("Invalid folder name")?)?;
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("Cannot create note root"),
+        }
+        let folder = config::local_note_folder(&path)?;
+        if self
+            .note_folders
+            .iter()
+            .any(|existing| existing.path == folder.path)
+        {
+            anyhow::bail!("This note root is already listed");
+        }
+        config::add_note_root(&folder.path).context("Cannot save note root in TUI config")?;
+        self.note_folders.push(folder);
+        self.switch_note_folder(self.note_folders.len() - 1, scans);
+        self.pane = Pane::Folders;
+        Ok(())
+    }
+
     fn create_note(&mut self) {
         let title = naming::new_note_title(Local::now().naive_local());
         let directory = match &self.folder_filter {
@@ -2263,14 +2438,7 @@ impl App {
             .parent()
             .unwrap_or_else(|| Path::new(""))
             .to_path_buf();
-        let mut ancestor = Some(directory.as_path());
-        while let Some(path) = ancestor {
-            self.expanded_subfolders.insert(path.to_path_buf());
-            if path.as_os_str().is_empty() {
-                break;
-            }
-            ancestor = path.parent();
-        }
+        self.select_directory(&directory);
         self.folder_filter = FolderFilter::Directory(directory.clone());
         self.notes = self
             .all_notes
@@ -2283,10 +2451,15 @@ impl App {
             .iter()
             .position(|note| note.relative_path == relative)
             .unwrap_or(0);
+    }
+
+    fn select_directory(&mut self, directory: &Path) {
+        self.expanded_subfolders
+            .extend(directory.ancestors().map(Path::to_path_buf));
         if let Some(index) = self
             .folder_rows()
             .iter()
-            .position(|row| row.entry == FolderEntry::Directory(directory.clone()))
+            .position(|row| matches!(&row.entry, FolderEntry::Directory(path) if path == directory))
         {
             self.selected_folder_row = index;
         }
@@ -2568,6 +2741,17 @@ impl App {
     }
 }
 
+impl NewFolderPrompt {
+    fn paste(&mut self, text: &str) {
+        if text.chars().any(char::is_control) {
+            self.error = Some("Paste a single line without control characters".into());
+        } else {
+            self.input.push_str(text);
+            self.error = None;
+        }
+    }
+}
+
 pub fn run(mut terminal: TerminalGuard, config: Config) -> anyhow::Result<()> {
     let (scan_tx, scan_rx) = mpsc::channel();
     let remembered_note = config::remembered_note(&config.note_folders[config.active_folder].path)?;
@@ -2645,6 +2829,22 @@ fn writable_note_directory(root: &Path, relative: &Path) -> anyhow::Result<PathB
         );
     }
     Ok(canonical_directory)
+}
+
+fn validate_folder_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+                )
+        })
+    {
+        anyhow::bail!("Enter one folder name without path separators or invalid characters");
+    }
+    Ok(())
 }
 
 fn previous_boundary(content: &str, cursor: usize) -> usize {
@@ -3195,6 +3395,123 @@ mod tests {
                 .iter()
                 .any(|row| row.entry == FolderEntry::Directory("work/archive".into()))
         );
+    }
+
+    fn folder_creation_app(root: &Path, show_subfolders: bool) -> App {
+        let mut app = App::new(Config {
+            note_folders: vec![NoteFolder {
+                name: "Notes".into(),
+                path: root.into(),
+                show_subfolders,
+            }],
+            active_folder: 0,
+            note_sort: NoteSort::LastModified,
+            save_interval_seconds: 10,
+            theme: Theme::default(),
+            ignored_subfolder_patterns: vec![r"^\.".into()],
+        });
+        app.scan_finished(0, Ok(scan::scan(root).unwrap()));
+        app
+    }
+
+    #[test]
+    fn creates_folders_under_the_root_and_highlighted_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = folder_creation_app(root.path(), true);
+        let (scan_tx, _scan_rx) = mpsc::channel();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let new_folder = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT);
+
+        app.handle_key(new_folder, &scan_tx);
+        app.handle_paste("Work");
+        app.handle_key(enter, &scan_tx);
+        assert!(root.path().join("Work").is_dir());
+        assert_eq!(app.folder_filter, FolderFilter::Directory("Work".into()));
+        assert_eq!(app.pane, Pane::Folders);
+
+        // The highlighted folder, not a previously active filter, is the parent.
+        app.folder_filter = FolderFilter::AllNotes;
+        app.handle_key(new_folder, &scan_tx);
+        app.handle_paste("Project notes");
+        app.handle_key(enter, &scan_tx);
+
+        let path = PathBuf::from("Work/Project notes");
+        assert!(root.path().join(&path).is_dir());
+        assert!(app.new_folder.is_none());
+        assert_eq!(app.folder_filter, FolderFilter::Directory(path.clone()));
+        assert_eq!(
+            app.folder_rows()[app.selected_folder_row].entry,
+            FolderEntry::Directory(path.clone())
+        );
+        assert_eq!(app.subfolders, [PathBuf::from("Work"), path]);
+        app.create_note();
+        assert_eq!(
+            app.current_note.as_deref().and_then(Path::parent),
+            Some(Path::new("Work/Project notes"))
+        );
+    }
+
+    #[test]
+    fn invalid_or_duplicate_folder_names_keep_the_prompt_open() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Existing")).unwrap();
+        fs::write(root.path().join("file.md"), "# Existing").unwrap();
+        let mut app = folder_creation_app(root.path(), true);
+        let (scan_tx, _scan_rx) = mpsc::channel();
+
+        for name in [
+            "",
+            "..",
+            "../escape",
+            "a/b",
+            r"a\b",
+            ".hidden",
+            "media",
+            "Existing",
+            "file.md",
+        ] {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+                &scan_tx,
+            );
+            app.handle_paste(name);
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &scan_tx);
+            assert!(app.new_folder.as_ref().unwrap().error.is_some(), "{name}");
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &scan_tx);
+            assert!(app.new_folder.is_none());
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        assert_eq!(app.folder_filter, FolderFilter::AllNotes);
+    }
+
+    #[test]
+    fn subfolder_creation_respects_disabled_subfolders() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = folder_creation_app(root.path(), false);
+        let (scan_tx, _scan_rx) = mpsc::channel();
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            &scan_tx,
+        );
+
+        assert!(app.new_folder.is_none());
+        assert!(app.status.contains("Use note subfolders"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_create_a_folder_through_a_replaced_symlink_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let work = root.path().join("Work");
+        fs::create_dir(&work).unwrap();
+        let mut app = folder_creation_app(root.path(), true);
+        fs::remove_dir(&work).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &work).unwrap();
+
+        assert!(app.create_subfolder(Path::new("Work"), "Outside").is_err());
+        assert!(!outside.path().join("Outside").exists());
     }
 
     #[test]

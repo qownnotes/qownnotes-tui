@@ -38,6 +38,8 @@ pub enum NoteSort {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     notes_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_note_roots: Vec<PathBuf>,
     #[serde(default)]
     selected_note_folder: Option<PathBuf>,
     #[serde(default)]
@@ -50,6 +52,7 @@ impl Default for FileConfig {
     fn default() -> Self {
         Self {
             notes_dir: None,
+            additional_note_roots: Vec::new(),
             selected_note_folder: None,
             selected_note: None,
             save_interval_seconds: default_save_interval_seconds(),
@@ -73,45 +76,32 @@ impl Config {
         let note_sort = note_sort_from_qsettings(&qownnotes_settings);
         let ignored_subfolder_patterns =
             ignored_subfolder_patterns_from_qsettings(&qownnotes_settings);
-        if let Some(notes_dir) = cli.notes_dir.clone().or(file.notes_dir.clone()) {
-            let path = notes_dir
-                .canonicalize()
-                .with_context(|| format!("cannot access note root {}", notes_dir.display()))?;
-            if !path.is_dir() {
-                bail!("note root is not a directory: {}", path.display());
-            }
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            return Ok(Self {
-                note_folders: vec![NoteFolder {
-                    name,
-                    path,
-                    show_subfolders: true,
-                }],
-                active_folder: 0,
-                note_sort,
-                ignored_subfolder_patterns,
-                save_interval_seconds,
-                theme: Theme::default(),
-            });
-        }
-
-        let (note_folders, qownnotes_active_folder) = qownnotes
-            .as_ref()
-            .and_then(discover_qownnotes_note_folders)
-            .context(
+        let explicit = cli.notes_dir.as_ref().or(file.notes_dir.as_ref());
+        let (mut note_folders, fallback) = if let Some(notes_dir) = explicit {
+            (vec![local_note_folder(notes_dir)?], 0)
+        } else {
+            qownnotes
+                .as_ref()
+                .and_then(discover_qownnotes_note_folders)
+                .unwrap_or_default()
+        };
+        append_local_note_folders(&mut note_folders, &file.additional_note_roots);
+        if note_folders.is_empty() {
+            bail!(
                 "no note root configured; pass --notes-dir PATH, set \
                  QOWNNOTES_TUI_NOTES_DIR, add notes_dir to the configuration file, \
-                 or configure a note folder in QOwnNotes",
-            )?;
-        let active_folder = selected_folder_index(
-            &note_folders,
-            file.selected_note_folder.as_deref(),
-            qownnotes_active_folder,
-        );
+                 or configure a note folder in QOwnNotes"
+            );
+        }
+        let active_folder = if explicit.is_some() {
+            0
+        } else {
+            selected_folder_index(
+                &note_folders,
+                file.selected_note_folder.as_deref(),
+                fallback,
+            )
+        };
         Ok(Self {
             note_folders,
             active_folder,
@@ -121,6 +111,44 @@ impl Config {
             theme: Theme::default(),
         })
     }
+}
+
+pub fn local_note_folder(path: &Path) -> anyhow::Result<NoteFolder> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("cannot access note root {}", path.display()))?;
+    if !path.is_dir() {
+        bail!("note root is not a directory: {}", path.display());
+    }
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    Ok(NoteFolder {
+        name,
+        path,
+        show_subfolders: true,
+    })
+}
+
+fn append_local_note_folders(folders: &mut Vec<NoteFolder>, roots: &[PathBuf]) {
+    for path in roots {
+        if let Ok(folder) = local_note_folder(path)
+            && !folders.iter().any(|existing| existing.path == folder.path)
+        {
+            folders.push(folder);
+        }
+    }
+}
+
+pub fn add_note_root(path: &Path) -> anyhow::Result<()> {
+    let mut file = load_file()?;
+    if !file.additional_note_roots.iter().any(|root| root == path) {
+        file.additional_note_roots.push(path.to_path_buf());
+    }
+    file.selected_note_folder = Some(path.to_path_buf());
+    save_file(&file)
 }
 
 fn selected_folder_index(
@@ -344,6 +372,32 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn loads_saved_local_note_roots_without_duplicating_existing_folders() {
+        let root = tempdir().unwrap();
+        let additional = tempdir().unwrap();
+        let file = FileConfig {
+            additional_note_roots: vec![
+                root.path().into(),
+                additional.path().into(),
+                root.path().join("missing"),
+            ],
+            selected_note_folder: Some(additional.path().canonicalize().unwrap()),
+            ..Default::default()
+        };
+        let file: FileConfig = toml::from_str(&toml::to_string_pretty(&file).unwrap()).unwrap();
+        let mut folders = vec![local_note_folder(root.path()).unwrap()];
+
+        append_local_note_folders(&mut folders, &file.additional_note_roots);
+
+        assert_eq!(folders.len(), 2);
+        assert!(folders[1].show_subfolders);
+        assert_eq!(
+            selected_folder_index(&folders, file.selected_note_folder.as_deref(), 0),
+            1
+        );
+    }
 
     #[test]
     fn discovers_the_active_qownnotes_folder() {

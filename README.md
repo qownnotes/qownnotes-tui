@@ -58,6 +58,8 @@ command writes the completion script to standard output.
 | `Enter`                   | Activate a note folder/subfolder or open a note      |
 | `Ctrl-Space`              | Open the link or toggle the checkbox at the cursor   |
 | `n`, `Ctrl-n`             | Create a timestamped note                            |
+| `N`                       | Create a folder in the active note tree              |
+| `Alt-n`                   | Create or add a separate note root                   |
 | `d`                       | Delete a note after confirmation                     |
 | `e`                       | Edit the selected note                               |
 | `E`, `Ctrl-e`             | Open the current note in an external editor          |
@@ -107,7 +109,17 @@ folder root (`/`), and its expandable note subfolders. Selecting a subfolder
 shows notes directly in that folder; selecting `All notes` shows the complete
 tree. Folder disclosure arrows can also be clicked to expand or collapse them.
 New notes are created in the selected subfolder, or in the note folder
-root when `All notes` is selected. For note folders discovered from QOwnNotes,
+root when `All notes` is selected. Press `N` to create a folder inside the
+highlighted directory in the Folders pane, or inside the active folder filter
+from the Notes or Viewer pane. `All notes` and `/` create directly under the
+active note root. The new folder is selected immediately.
+
+Press `Alt-n` to create a separate note root or add an existing directory.
+Enter its absolute path; the parent directory must already exist. These roots
+are saved in the TUI configuration and listed on future launches, even when
+you start with `--notes-dir`. They are not registered in the QOwnNotes database.
+
+For note folders discovered from QOwnNotes,
 the subfolder tree is enabled only when **Use note subfolders** is enabled for
 that folder in QOwnNotes. Subfolders matching QOwnNotes' semicolon-separated
 `ignoreNoteSubFolders` regular expressions are not scanned or displayed.

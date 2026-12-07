@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -31,10 +32,7 @@ pub fn scan_with_subfolders(
 ) -> anyhow::Result<NoteInventory> {
     let mut notes = Vec::new();
     let mut subfolders = Vec::new();
-    let ignored_subfolders = ignored_subfolder_patterns
-        .iter()
-        .filter_map(|pattern| Regex::new(pattern).ok())
-        .collect::<Vec<_>>();
+    let ignored_subfolders = subfolder_patterns(ignored_subfolder_patterns);
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -46,12 +44,7 @@ pub fn scan_with_subfolders(
         .filter_entry(move |entry| {
             entry.depth() == 0
                 || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || (!RESERVED_DIRECTORIES
-                    .iter()
-                    .any(|reserved| entry.file_name() == *reserved)
-                    && !ignored_subfolders.iter().any(|pattern| {
-                        pattern.is_match(entry.file_name().to_string_lossy().as_ref())
-                    }))
+                || !is_ignored_subfolder(entry.file_name(), &ignored_subfolders)
         })
         .build();
 
@@ -82,6 +75,22 @@ pub fn scan_with_subfolders(
     }
     subfolders.sort();
     Ok(NoteInventory { notes, subfolders })
+}
+
+pub fn subfolder_patterns(patterns: &[String]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|pattern| Regex::new(pattern).ok())
+        .collect()
+}
+
+pub fn is_ignored_subfolder(name: &OsStr, patterns: &[Regex]) -> bool {
+    RESERVED_DIRECTORIES
+        .iter()
+        .any(|reserved| name == *reserved)
+        || patterns
+            .iter()
+            .any(|pattern| pattern.is_match(&name.to_string_lossy()))
 }
 
 fn searchable_text(path: &Path) -> Arc<str> {
